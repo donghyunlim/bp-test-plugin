@@ -277,6 +277,8 @@ export async function createPortalRunner(config, runDir, opts = {}) {
   let current = { menuCd: null, frame: null, frameUrl: null };
   const caches = new Map();
   const unresolved = [];
+  const forbiddenMenus = new Set();
+  const unportedMenus = new Set();
 
   // Per-case recorder; listeners write into whatever `rec` is current.
   let rec = newRec();
@@ -505,14 +507,30 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     const mode = portal.openMode || 'dashboard';
     const route = tc.portal?.route;
     if (mode === 'direct' && route) return openDirect(menuCd, route);
+    // Isolation: the shell restores every tab it ever opened from sessionStorage
+    // ("sales-portal.workspace-tabs.v2", max 30 tabs; beyond that a new menu does not open and
+    // the old frames stay). Start each new menu from an empty session so the Nth menu behaves
+    // like the first.
+    if (page.url().startsWith(origin)) await page.evaluate(() => sessionStorage.clear()).catch(() => {});
     const response = await page.goto(baseUrl + entryPath.replace('{menuCd}', encodeURIComponent(menuCd)), { waitUntil: 'domcontentloaded' });
     // Gateway error on the shell: nothing to look for; the step retry handles it.
     if (response && response.status() >= 500) { current.menuCd = null; return; }
     if (/^\/login/.test(new URL(page.url()).pathname) || new URL(page.url()).origin !== origin) {
       throw Object.assign(new Error('LOGIN_NEEDED'), { blocked: 'login' });
     }
-    const keyed = page.locator(`iframe[data-workspace-frame][data-tab-key="${menuCd}"]`);
-    const anyFrame = page.locator('iframe[data-workspace-frame]:visible');
+    if (response?.status() === 403 || await isForbidden(page.mainFrame())) throw forbiddenError();
+    // Shell toasts (top right) overlap the menu frame and intercept clicks; keep them visible
+    // (they are still read for errors) but let pointer events through.
+    await page.addStyleTag({ content: '[data-toast-root],[data-toast-root] *{pointer-events:none!important}' }).catch(() => {});
+    const keyed = page.locator([
+      `iframe[data-workspace-frame][data-tab-key="${menuCd}"]`,
+      `iframe[data-workspace-frame][src*="_salesPortalAuditMenuId=${menuCd}&"]`,
+      `iframe[data-workspace-frame][src$="_salesPortalAuditMenuId=${menuCd}"]`,
+      `iframe[data-workspace-frame][src*="/legacy-menus/${menuCd}?"]`,
+      `iframe[data-workspace-frame][src$="/legacy-menus/${menuCd}"]`,
+      `iframe[data-workspace-frame][src*="/porting-excluded-menus/${menuCd}"]`,
+    ].join(','));
+    const activeFrame = page.locator('iframe[data-workspace-frame]:visible');
     // The shell builds its workspace iframe from JS: stop waiting once the shell is loaded and quiet.
     const shellFrame = page.locator('iframe[data-workspace-frame]');
     const shellDone = (async () => {
@@ -520,13 +538,29 @@ export async function createPortalRunner(config, runDir, opts = {}) {
       await networkQuiet(150, idleCap);
       if (!(await shellFrame.count())) await networkQuiet(150, 1000);
     })();
-    const appeared = keyed.or(anyFrame).first().waitFor({ state: 'attached', timeout: actionTimeout }).then(() => true, () => false);
+    const appeared = keyed.first().waitFor({ state: 'attached', timeout: actionTimeout }).then(() => true, () => false);
     await Promise.race([appeared, shellDone]);
     let handle = null;
     if (await keyed.count()) handle = keyed.first();
-    else if (await anyFrame.count()) handle = anyFrame.first();
-    else if (await shellFrame.count()) handle = shellFrame.last();
+    else if ((await activeFrame.count()) === 1) {
+      // The active tab only, and never one that belongs to another menu.
+      const src = (await activeFrame.first().getAttribute('src').catch(() => '')) || '';
+      const owner = /[?&]_salesPortalAuditMenuId=([^&#]+)/.exec(src)?.[1] || /\/(?:legacy-menus|porting-excluded-menus)\/(\w+)/.exec(src)?.[1];
+      if (!owner || owner === menuCd) handle = activeFrame.first();
+    }
     if (!handle) {
+      if (!route || tc.navigation) {
+        // Navigation (folder) menus open no tab: the shell itself is what there is to observe.
+        current.frame = page.mainFrame();
+        current.frameUrl = page.url();
+        return;
+      }
+      if (await shellFrame.count()) {
+        // A shell without this menu's tab: never observe another menu's frame.
+        const notice = (await page.locator('[role=status],[data-ui-component=notice],.workspace-notice').allInnerTexts().catch(() => []))
+          .filter((t) => /탭|tab/i.test(t));
+        throw new Error(`menu tab not opened${notice.length ? `: ${notice.join(' ').slice(0, 120)}` : ''}`);
+      }
       if (route) return openDirect(menuCd, route);
       // The entry page itself is the menu (no shell).
       current.frame = page.mainFrame();
@@ -539,8 +573,16 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     await frame.waitForLoadState('domcontentloaded');
     // Wait until the frame leaves about:blank.
     await frame.waitForFunction(() => location.href !== 'about:blank' && document.body, null, { timeout: actionTimeout }).catch(() => {});
+    if (await isForbidden(frame)) throw forbiddenError();
+    // Menus not ported yet show a placeholder page (/legacy-menus/<cd>, /porting-excluded-menus/<cd>).
+    if (/^\/(legacy-menus|porting-excluded-menus)\//.test(pathOf(frame.url()))) {
+      throw Object.assign(new Error('not ported (placeholder page)'), { skipped: true });
+    }
     current.frameUrl = frame.url();
   }
+
+  const isForbidden = (frame) => frame.evaluate(() => !!document.querySelector('[data-ui-page="error-forbidden"]')).catch(() => false);
+  const forbiddenError = () => Object.assign(new Error('no permission (403)'), { blocked: 'permission' });
 
   async function openDirect(menuCd, route) {
     const u = new URL(route, `${baseUrl}/`);
@@ -548,6 +590,7 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     if (!u.searchParams.has('_salesPortalAuditMenuId')) u.searchParams.set('_salesPortalAuditMenuId', menuCd);
     const response = await page.goto(u.href, { waitUntil: 'domcontentloaded' });
     if (response && response.status() >= 500) { current.menuCd = null; return; }
+    if (response?.status() === 403 || await isForbidden(page.mainFrame())) throw forbiddenError();
     if (/^\/login/.test(new URL(page.url()).pathname)) throw Object.assign(new Error('LOGIN_NEEDED'), { blocked: 'login' });
     current.frame = page.mainFrame();
     current.frameUrl = page.url();
@@ -616,6 +659,13 @@ export async function createPortalRunner(config, runDir, opts = {}) {
 
   async function fillValue(locator, type, value) {
     if (['date', 'month'].includes(type)) value = normalizeDateValue(value, type);
+    const state = await locator.evaluate((e) => ({ locked: Boolean(e.readOnly || e.disabled), value: e.value ?? '' })).catch(() => null);
+    if (state?.locked) {
+      // Read-only/disabled field: fine when it already shows the value, otherwise fail fast.
+      const n = (t) => String(t).normalize('NFKC').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+      if (n(state.value) === n(value) || (n(value) && n(state.value).includes(n(value)))) return;
+      throw new Error(`read-only field shows "${state.value}", wanted "${value}"`);
+    }
     await locator.fill(String(value));
     if (await pickLookupOption(locator, String(value))) return;
     await locator.dispatchEvent('change').catch(() => {});
@@ -647,6 +697,26 @@ export async function createPortalRunner(config, runDir, opts = {}) {
   async function doSelect(tc, kase, step) {
     const { hit, locator } = await locate(tc, kase, step, 'select');
     const value = String(step.value ?? '');
+    if (hit.type === 'radio' || hit.type === 'checkbox') {
+      // A radio/checkbox group used as a choice: tick the member whose label matches the value.
+      const pick = await hit.frame.evaluate(({ sel, value }) => {
+        const n = (t) => String(t ?? '').normalize('NFKC').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const scope = el.closest('fieldset,[role=group],[role=radiogroup],.xpf-search-field,td,div') || document;
+        const group = el.name ? [...document.querySelectorAll(`input[name="${CSS.escape(el.name)}"]`)] : [...scope.querySelectorAll(`input[type=${el.type}]`)];
+        const text = (i) => n((i.labels?.[0]?.textContent) || i.getAttribute('aria-label') || i.parentElement?.textContent || i.value);
+        const target = group.find((i) => text(i) === n(value)) || group.find((i) => n(i.value) === n(value)) || group.find((i) => n(value) && text(i).includes(n(value)));
+        if (!target) return { have: group.map((i) => (i.labels?.[0]?.textContent || i.value).trim()).slice(0, 10) };
+        document.querySelectorAll('[data-bpqa-target]').forEach((e) => e.removeAttribute('data-bpqa-target'));
+        target.setAttribute('data-bpqa-target', '1');
+        return { ok: true };
+      }, { sel: hit.selector, value });
+      if (!pick?.ok) throw new Error(`option not found: ${value}${pick?.have ? ` (have: ${pick.have.join(', ')})` : ''}`);
+      const target = hit.frame.locator('[data-bpqa-target="1"]').first();
+      await target.setChecked(true, { force: !(await target.isVisible()) });
+      return;
+    }
     if (hit.tag !== 'select') {
       // Lookup / combobox input: type the text and pick the matching option.
       await fillValue(locator, hit.type, value);
@@ -954,6 +1024,8 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     const denied = denyKind(config, tc, kase);
     if (denied && isWriteCase(tc, kase)) return line('blocked', `write scope: denyKinds (${denied})`);
 
+    if (forbiddenMenus.has(String(tc.menuCd))) return line('blocked', 'no permission (403)');
+    if (unportedMenus.has(String(tc.menuCd))) return line('skipped', 'not ported (placeholder page)');
     const state = await login();
     if (!state.ok) return line('blocked', state.reason === 'LOGIN_NEEDED' ? 'login: LOGIN_NEEDED' : `login: ${state.reason}`);
     await ensureContext(); // pool workers receive a shared login state and start without a context
@@ -963,6 +1035,7 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     let failure = null;
     let blockedReason = null;
     let unsureReason = null;
+    let skippedReason = null;
     const steps = kase.steps || [];
     try {
       if (current.menuCd !== String(tc.menuCd) && steps[0]?.do !== 'open') {
@@ -982,12 +1055,20 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     } catch (error) {
       const at = error.stepIndex !== undefined ? `step ${error.stepIndex + 1} ${steps[error.stepIndex]?.do}: ` : '';
       const msg = String(error?.message || error).split('\n')[0].slice(0, 200);
-      if (error.blocked === 'server') blockedReason = `server ${msg}`;
+      if (error.skipped) {
+        skippedReason = msg;
+        unportedMenus.add(String(tc.menuCd));
+        current = { menuCd: null, frame: null, frameUrl: null };
+      } else if (error.blocked === 'permission') {
+        blockedReason = 'no permission (403)';
+        forbiddenMenus.add(String(tc.menuCd)); // decided once per menu: later cases skip at once
+        current = { menuCd: null, frame: null, frameUrl: null };
+      } else if (error.blocked === 'server') blockedReason = `server ${msg}`;
       else if (error.blocked) blockedReason = error.blocked === 'login' ? 'login: LOGIN_NEEDED' : `${error.blocked}: ${msg}`;
       else if (error.unresolved || error.unsure) unsureReason = `${at}${msg}`;
       else failure = `${at}${msg}`;
-      if (/unresolved|stale|not attached|strict mode/i.test(msg)) {
-        // Drop a cached selector that no longer works.
+      if (error.stepIndex !== undefined) {
+        // Drop the cached selector of the failing step; it is re-resolved next time.
         const step = steps[error.stepIndex];
         if (step?.label) cacheFor(String(tc.menuCd)).delete(`${kindForStep(step.do)}:${step.label}`);
       }
@@ -1013,7 +1094,7 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     if (rec.notClicked.length) observed.notClicked = rec.notClicked;
 
     const checks = [];
-    if (!blockedReason) {
+    if (!blockedReason && !skippedReason) {
       for (const expect of kase.expect || []) {
         const c = await check(expect, observed).catch((error) => ({ type: expect.type, ok: null, actual: String(error.message), expected: '' }));
         if (c) checks.push(c);
@@ -1027,7 +1108,8 @@ export async function createPortalRunner(config, runDir, opts = {}) {
 
     let verdict;
     let reason;
-    if (blockedReason) { verdict = 'blocked'; reason = blockedReason; }
+    if (skippedReason) { verdict = 'skipped'; reason = skippedReason; }
+    else if (blockedReason) { verdict = 'blocked'; reason = blockedReason; }
     else if (failure) { verdict = 'fail'; reason = alerts.length ? `alert: ${alerts[0]}; ${failure}` : failure; }
     else if (checks.some((c) => c.ok === false)) {
       verdict = 'fail';

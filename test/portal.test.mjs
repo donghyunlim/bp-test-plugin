@@ -8,10 +8,29 @@ import { join } from 'node:path';
 import { createPortalRunner, normalizeDateValue, runPortalPool, writeAllowed } from '../cli/lib/portal.mjs';
 import { exactLabel, normalizeLabel } from '../cli/lib/portal-resolve.mjs';
 
+// Imitates the real shell: tabs persist in sessionStorage and are all restored; only the active
+// tab's iframe is visible; beyond MAX_TABS a new menu does not open (a notice is shown instead).
 const SHELL = (menuCd) => `<!doctype html><html lang="ko"><body>
 <nav><a href="/dashboard?menuCd=1">메뉴</a></nav>
-<div class="tabs"><iframe data-workspace-frame data-tab-key="${menuCd}" style="width:1400px;height:800px"
-  src="/menu/${menuCd}?embedded=true&_salesPortalAuditMenuId=${menuCd}"></iframe></div>
+<p role="status" id="notice"></p>
+<div class="tabs" id="panels"></div>
+<script>
+  const MAX_TABS = 2;
+  const key = 'fixture.workspace-tabs';
+  const state = JSON.parse(sessionStorage.getItem(key) || '{"tabs":[],"active":""}');
+  if (!state.tabs.includes('${menuCd}')) {
+    if (state.tabs.length >= MAX_TABS) document.getElementById('notice').textContent = '탭을 더 열 수 없습니다.';
+    else { state.tabs.push('${menuCd}'); state.active = '${menuCd}'; }
+  } else state.active = '${menuCd}';
+  sessionStorage.setItem(key, JSON.stringify(state));
+  for (const cd of state.tabs) {
+    const f = document.createElement('iframe');
+    f.dataset.workspaceFrame = ''; f.dataset.tabKey = 'tab-' + cd; // tab keys need not equal menuCd
+    f.style.cssText = 'width:1400px;height:800px;display:' + (cd === state.active ? 'block' : 'none');
+    f.src = '/menu/' + cd + '?embedded=true&_salesPortalAuditMenuId=' + cd;
+    document.getElementById('panels').append(f);
+  }
+</script>
 <dialog data-ui-component="alert-modal" role="alertdialog">
   <p data-ui-part="message"></p>
   <button type="button" data-alert-modal-cancel data-ui-action="cancel" hidden>취소</button>
@@ -102,6 +121,10 @@ function startServer({ requireLogin = false } = {}) {
     const send = (status, type, body, headers = {}) => { res.writeHead(status, { 'content-type': `${type}; charset=utf-8`, ...headers }); res.end(body); };
     if (url.pathname === '/login') return send(200, 'text/html', '<form><input name="accountId"></form>');
     if (requireLogin) return send(302, 'text/plain', '', { location: '/login' });
+    if (url.pathname === '/dashboard' && url.searchParams.get('menuCd') === '9403') {
+      seen.forbidden = (seen.forbidden || 0) + 1;
+      return send(403, 'text/html', '<!doctype html><html><body><main data-ui-page="error-forbidden"><h1>접근 권한이 없습니다</h1></main></body></html>');
+    }
     if (url.pathname === '/dashboard') {
       const cd = url.searchParams.get('menuCd');
       return send(200, 'text/html', cd ? SHELL(cd) : '<!doctype html><html><body><h1>dashboard</h1></body></html>');
@@ -290,6 +313,27 @@ describe('portal runner (fixture)', () => {
     assert.match(r.reason, /unresolved label/);
     const miss = runner.unresolved.find((u) => u.caseId === '9001-U01');
     assert.ok(miss.suggestions.includes('날짜'));
+  });
+
+  test('menus opened in sequence on one runner stay isolated (tab limit in the shell)', async () => {
+    const seen = [];
+    for (const cd of ['9201', '9202', '9203']) {
+      const kase = { id: `${cd}-S01`, steps: [{ do: 'open' }, { do: 'waitIdle' }], expect: [{ type: 'noError' }, { type: 'visible', text: `샘플 리스트 ${cd}` }, { type: 'columns', includes: ['회원명'] }] };
+      const r = await runner.runCase(tc(cd, [kase]), kase);
+      assert.equal(r.verdict, 'pass', JSON.stringify(r));
+      seen.push(r.observed.texts[0]);
+    }
+    assert.deepEqual(seen, ['샘플 리스트 9201', '샘플 리스트 9202', '샘플 리스트 9203']);
+  });
+
+  test('forbidden menu -> blocked "no permission (403)" for every case, decided once', async () => {
+    const cases = ['S01', 'S02', 'S03'].map((n) => ({ id: `9403-${n}`, steps: [{ do: 'open' }, { do: 'waitIdle' }], expect: [{ type: 'noError' }] }));
+    const before = fx.seen.forbidden || 0;
+    const out = [];
+    for (const kase of cases) out.push(await runner.runCase(tc('9403', cases), kase));
+    assert.deepEqual(out.map((r) => [r.verdict, r.reason]), cases.map(() => ['blocked', 'no permission (403)']));
+    assert.equal((fx.seen.forbidden || 0) - before, 1, 'the forbidden menu is opened only once');
+    assert.ok(out[2].ms < 50);
   });
 
   test('non-portal case is skipped', async () => {

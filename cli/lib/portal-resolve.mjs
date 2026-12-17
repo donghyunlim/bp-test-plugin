@@ -47,12 +47,15 @@ function resolveInPage({ label, kind }) {
   const wantNorm = norm(label);
   const wantKebab = String(label ?? '').trim().toLowerCase();
 
+  // Visible to a user: rendered, larger than a screen-reader-only 1px box, not aria-hidden.
   const visible = (el) => {
     if (!el || !el.isConnected) return false;
-    if (typeof el.checkVisibility === 'function') {
-      return el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true });
-    }
-    return el.getClientRects().length > 0;
+    const shown = typeof el.checkVisibility === 'function'
+      ? el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true }) : el.getClientRects().length > 0;
+    if (!shown) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 2 && r.height <= 2) return false;
+    return !el.closest('[aria-hidden=true]');
   };
   const FIELD_SEL = [
     'input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=image])',
@@ -201,7 +204,9 @@ function resolveInPage({ label, kind }) {
   for (const scope of scopes) {
     const hits = tiers(candidatesIn(scope));
     if (!hits.length) continue;
-    hits.sort((a, b) => (a.tier - b.tier) || ((a.dist ?? 0) - (b.dist ?? 0))
+    // For fill/select, a checkbox/radio sharing the label (e.g. "Rep [lookup] [x] 재직") ranks last.
+    const checkLike = (el) => (kind === 'field' || kind === 'select') && el.matches('input[type=checkbox],input[type=radio],[role=checkbox],[role=switch]');
+    hits.sort((a, b) => (Number(checkLike(a.el)) - Number(checkLike(b.el))) || (a.tier - b.tier) || ((a.dist ?? 0) - (b.dist ?? 0))
       || (Number(visible(b.el)) - Number(visible(a.el)))
       || (Number(Boolean(a.el.disabled)) - Number(Boolean(b.el.disabled))));
     const best = hits[0];
@@ -300,23 +305,28 @@ async function resolveOne(frames, label, kind, cache) {
   const key = `${kind}:${label}`;
   const cached = cache?.get(key);
   if (cached) {
-    for (const frame of frames) {
+    for (const [order, frame] of frames.entries()) {
       if (frame.isDetached?.()) continue;
       const count = await frame.locator(cached.selector).count().catch(() => 0);
-      if (count === 1) {
+      const usable = order === 0 || await frame.locator(cached.selector).first()
+        .evaluate((e) => !!e.closest('dialog[open],[role=dialog],[aria-modal=true]')).catch(() => false);
+      if (count === 1 && usable) {
         const visible = await frame.locator(cached.selector).isVisible().catch(() => false);
         return { ...cached, found: true, frame, fromCache: true, visible };
       }
     }
   }
   let firstMiss = null;
-  const hits = [];
+  let hits = [];
   for (const [order, frame] of frames.entries()) {
     if (frame.isDetached?.()) continue;
     const r = await resolveInFrame(frame, label, kind).catch((error) => ({ found: false, error: String(error?.message || error) }));
     if (r.found) hits.push({ ...r, frame, order });
     else if (!firstMiss) firstMiss = r;
   }
+  // The shell (any frame after the menu frame) only counts inside an open dialog: its own
+  // controls (menu search, tabs, toasts) are never the menu's controls.
+  if (frames.length > 1) hits = hits.filter((h) => h.order === 0 || h.inDialog);
   if (!hits.length) return firstMiss || { found: false, suggestions: [] };
   // An open dialog anywhere beats the page; an exact hit (tier <= 3) in the menu frame beats
   // the shell; fuzzy hits rank by tier, then frame order (menu frame first).

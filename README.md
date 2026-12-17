@@ -32,7 +32,7 @@ docs/CONTRACT.md        TC, 결과, 설정 파일 형식
 ## 설치
 
 ```sh
-/plugin marketplace add <이 저장소 주소>
+/plugin marketplace add donghyunlim/bp-test-plugin
 /plugin install bp-test-plugin@bp-test-plugin
 ```
 
