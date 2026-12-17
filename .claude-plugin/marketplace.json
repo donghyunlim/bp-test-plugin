@@ -1,0 +1,7 @@
+{
+  "name": "bp-test-plugin",
+  "owner": { "name": "donghyunlim" },
+  "plugins": [
+    { "name": "bp-test-plugin", "source": "./", "description": "One-request integration QA (browser DOM + remote-desktop OCR) with PRD-generated test cases and an HTML report." }
+  ]
+}

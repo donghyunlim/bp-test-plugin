@@ -1,0 +1,7 @@
+{
+  "name": "bp-test-plugin",
+  "version": "0.1.0",
+  "description": "One-request integration QA for a web admin and its legacy desktop counterpart: test cases generated from PRD tables, replayed by machine in the browser (DOM) and in a remote-desktop window (capture + OCR), judged mechanically, with a model used only for unclear rows, and an HTML report.",
+  "author": { "name": "donghyunlim" },
+  "license": "MIT"
+}

@@ -1,0 +1,19 @@
+{
+  "name": "bp-test-plugin",
+  "version": "0.1.0",
+  "description": "Generate test cases from PRD tables once and replay them by machine on two targets.",
+  "type": "module",
+  "bin": {
+    "bpqa": "cli/bpqa.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "playwright": "^1.66.0"
+  },
+  "license": "MIT"
+}
