@@ -431,7 +431,7 @@ describe('portal runner (fixture)', () => {
   });
 
   test('a fill the page does not keep fails the step', async () => {
-    const kase = { id: '9001-F01', steps: [{ do: 'open' }, { do: 'fill', label: '관리번호', value: '17095009' }], expect: [{ type: 'noError' }] };
+    const kase = { id: '9001-F01', steps: [{ do: 'open' }, { do: 'fill', label: '관리번호', value: '17503399' }], expect: [{ type: 'noError' }] };
     const r = await runner.runCase(tc('9001', [kase]), kase);
     assert.equal(r.verdict, 'fail');
     assert.match(r.reason, /fill not applied: 관리번호/);
@@ -497,7 +497,7 @@ describe('helpers', () => {
     assert.match(normalizeDateValue('오늘'), /^\d{4}-\d{2}-\d{2}$/);
     assert.equal(normalizeLabel(' 부 서: '), '부서');
     assert.equal(exactLabel('날짜 *'), '날짜');
-    assert.equal(looksLikeDate('17095009'), false); // a sales number
+    assert.equal(looksLikeDate('17503399'), false); // a sales number
     assert.equal(looksLikeDate('20260710'), true);
     assert.equal(looksLikeDate('2026-07-10 ~ 2026-07-11'), true);
   });

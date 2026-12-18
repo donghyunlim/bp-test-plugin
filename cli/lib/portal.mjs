@@ -226,7 +226,7 @@ function readPageState({ errorText, menu }) {
 // Reads and dismisses an open alert modal / dialog that carries a message.
 const DATE_WORD = /^(오늘|금일|어제|전일|내일|이번\s*달|당월)$/;
 export function looksLikeDate(value) {
-  // Only real calendar dates (19xx/20xx, month 1-12, day 1-31): "17095009" is a sales number, not a date.
+  // Only real calendar dates (19xx/20xx, month 1-12, day 1-31): "17503399" is a sales number, not a date.
   const isDate = (v) => {
     const m = /^(\d{4})[.\-/]?(\d{1,2})(?:[.\-/]?(\d{1,2}))?\.?$/.exec(v);
     if (!m) return false;
