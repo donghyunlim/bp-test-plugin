@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createPortalRunner, normalizeDateValue, runPortalPool, writeAllowed } from '../cli/lib/portal.mjs';
+import { createPortalRunner, looksLikeDate, normalizeDateValue, runPortalPool, writeAllowed } from '../cli/lib/portal.mjs';
 import { exactLabel, normalizeLabel } from '../cli/lib/portal-resolve.mjs';
 
 // Imitates the real shell: tabs persist in sessionStorage and are all restored; only the active
@@ -68,8 +68,27 @@ const MENU = (menuCd) => `<!doctype html><html lang="ko"><body data-embedded-pag
     <button type="button" data-ui-action="flaky" id="b-flaky">재시도조회</button>
     <button type="button" data-ui-action="down" id="b-down">점검조회</button>
     <button type="button" data-ui-action="spin" id="b-spin">무한로딩</button>
+    <button type="button" data-ui-action="stale-empty" id="b-stale">빈조회</button>
+    <label class="xpf-search-field"><span>관리번호</span>
+      <input type="text" name="mgmtNo" data-ui-field="mgmt-no" id="f-mgmt" oninput="this.value = ''"></label>
+    <div class="xpf-search-field" data-member-id-search-component data-member-id-search-mode="select" data-ui-component="member-id-search">
+      <span>회원ID</span>
+      <input type="text" name="memberId" data-member-id-search-id data-ui-field="member-id" id="f-member-id">
+      <input type="text" name="memberName" data-member-id-search-name data-ui-field="member-name" readonly aria-label="회원명 표시">
+      <input type="hidden" name="memberIdSelection" data-member-selection>
+    </div>
+    <button type="button" data-ui-action="member-search" id="b-member-search">회원조회</button>
+    <label class="xpf-search-field"><span>담당</span>
+      <span data-code-lookup><input type="hidden" name="repCode" value="E1" data-code-lookup-code>
+        <input type="text" value="홍길동" data-code-lookup-display data-ui-field="rep-display" id="f-rep">
+        <button type="button" data-code-lookup-clear aria-label="담당 조건 초기화" onclick="this.parentElement.querySelectorAll('input').forEach((i) => { i.value = ''; })">×</button></span></label>
+    <button type="button" data-ui-action="paged-search" id="b-paged">총계조회</button>
   </form>
   <div class="sales-detail-loading" data-ui-state="loading" hidden>loading</div>
+  <div data-member-dialog role="dialog" aria-label="회원 검색" hidden>
+    <table><tbody data-member-result-body></tbody></table>
+    <button type="button" data-member-dialog-close>닫기</button>
+  </div>
   <form hidden>
   </form>
   <section><div class="xpf-section-title"><h2>목록</h2><span data-ui-part="count"></span></div>
@@ -112,6 +131,43 @@ const MENU = (menuCd) => `<!doctype html><html lang="ko"><body data-embedded-pag
   document.getElementById('b-flaky').onclick = () => fetch('/api/${menuCd}/flaky');
   document.getElementById('b-down').onclick = () => fetch('/api/${menuCd}/down');
   document.getElementById('b-spin').onclick = () => { vp.dataset.uiState = 'loading'; };
+  document.getElementById('b-paged').onclick = async () => {
+    // A paged grid: the page shows 3 rows, the server and the count text say 30.
+    const data = await (await fetch('/api/${menuCd}/paged?offset=0&pageSize=3')).json();
+    table.tBodies[0].innerHTML = data.items.map((r, i) => '<tr><td></td><td>' + (i + 1) + '</td><td>' + r + '</td><td>1</td></tr>').join('');
+    table.tFoot.hidden = true;
+    table.setAttribute('aria-rowcount', String(data.items.length + 1));
+    document.querySelector('[data-ui-part=count]').textContent = '조회 결과 ' + data.totalCount + '건';
+  };
+  document.getElementById('b-stale').onclick = () => {
+    // Empty result but a stale aria-rowcount (footer toggled after the rows were set).
+    table.tBodies[0].innerHTML = '<tr data-empty-row><td colspan="4" class="xpf-empty">조회된 내역이 없습니다.</td></tr>';
+    table.setAttribute('aria-rowcount', '3');
+    document.querySelector('[data-ui-part=count]').textContent = '조회 결과 0건';
+    vp.dataset.uiState = 'empty';
+  };
+  // Member lookup imitation: Enter selects an exact single match, otherwise opens the dialog.
+  const idInput = document.getElementById('f-member-id');
+  const dialog = document.querySelector('[data-member-dialog]');
+  const choose = (m) => { idInput.value = m.id; form.memberName.value = m.name; form.memberIdSelection.value = m.id; dialog.hidden = true; };
+  idInput.addEventListener('input', () => { form.memberIdSelection.value = ''; form.memberName.value = ''; });
+  idInput.addEventListener('keydown', async (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const items = await (await fetch('/api/members?memberId=' + encodeURIComponent(idInput.value))).json();
+    const exact = items.filter((m) => m.id === idInput.value);
+    if (items.length === 1 && exact.length === 1) return choose(exact[0]);
+    const body = dialog.querySelector('[data-member-result-body]');
+    body.innerHTML = items.map((m, i) => '<tr data-member-index="' + i + '"><td>' + m.id + '</td><td>' + m.name + '</td></tr>').join('');
+    body.querySelectorAll('tr').forEach((tr) => tr.addEventListener('dblclick', () => choose(items[Number(tr.dataset.memberIndex)])));
+    dialog.querySelector('[data-member-dialog-close]').onclick = () => { dialog.hidden = true; };
+    dialog.hidden = false;
+  });
+  document.getElementById('b-member-search').onclick = async () => {
+    const selected = form.memberIdSelection.value === idInput.value ? idInput.value : '';
+    await fetch('/api/${menuCd}/search', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memberId: selected }) });
+    document.querySelector('[data-ui-part=count]').textContent = '회원:' + (selected || '-');
+  };
 </script></body></html>`;
 
 function startServer({ requireLogin = false } = {}) {
@@ -147,6 +203,12 @@ function startServer({ requireLogin = false } = {}) {
     if (url.pathname.endsWith('/totals')) { seen.totals += 1; return send(200, 'application/json', '{}'); }
     if (url.pathname.endsWith('/flaky')) { seen.flaky += 1; return send(seen.flaky % 2 ? 503 : 200, 'application/json', '{}'); }
     if (url.pathname.endsWith('/down')) return send(503, 'text/plain', 'unavailable');
+    if (url.pathname.endsWith('/paged')) return send(200, 'application/json', JSON.stringify({ totalCount: 30, items: ['a', 'b', 'c'] }));
+    if (url.pathname === '/api/members') {
+      const all = [{ id: 'm-one', name: '하나' }, { id: 'm-two', name: '둘' }, { id: 'm-two2', name: '둘둘' }];
+      const q = url.searchParams.get('memberId') || '';
+      return send(200, 'application/json', JSON.stringify(all.filter((m) => m.id.startsWith(q))));
+    }
     if (url.pathname.endsWith('/save')) { seen.saves += 1; return send(200, 'application/json', '{}'); }
     return send(404, 'text/plain', 'not found');
   });
@@ -213,6 +275,9 @@ describe('portal runner (fixture)', () => {
     assert.ok(existsSync(join(runDir, r.shots[0])));
     assert.ok(fx.seen.searches >= 1, 'query POST allowed');
     assert.ok(fx.seen.totals >= 1, '/totals POST allowed');
+    assert.equal(r.observed.request.method, 'POST');
+    assert.equal(r.observed.request.path, '/api/9001/search');
+    assert.deepEqual(r.observed.request.body, { planDate: '2026-08-04', dept: 'D1', active: false });
     const recipe = JSON.parse(readFileSync(join(home, 'recipes', 'portal', '9001.json'), 'utf8'));
     assert.equal(recipe.labels['field:날짜'].selector, '#f-plan-date');
     assert.equal(recipe.labels['action:조회'].selector, '#b-search');
@@ -336,6 +401,55 @@ describe('portal runner (fixture)', () => {
     assert.ok(out[2].ms < 50);
   });
 
+  test('empty result with a stale aria-rowcount counts 0 rows', async () => {
+    const kase = { id: '9001-E02', steps: [{ do: 'open' }, { do: 'click', label: '빈조회' }], expect: [{ type: 'rows', op: '==', value: 0 }] };
+    const r = await runner.runCase(tc('9001', [kase]), kase);
+    assert.equal(r.verdict, 'pass', JSON.stringify(r));
+    assert.equal(r.observed.rows, 0);
+  });
+
+  test('row counts: response total > count text > aria > DOM, with the sources exposed', async () => {
+    const kase = { id: '9001-P01', steps: [{ do: 'open' }, { do: 'click', label: '총계조회' }], expect: [{ type: 'rows', op: '==', value: 30 }] };
+    const r = await runner.runCase(tc('9001', [kase]), kase);
+    assert.equal(r.verdict, 'pass', JSON.stringify(r));
+    assert.deepEqual(r.observed.rowCounts, { aria: 3, dom: 3, text: 30, response: 30 });
+    assert.equal(r.observed.rowCountConflict, true);
+    assert.equal(r.observed.request.total, 30);
+  });
+
+  test('fill "" clears a preset select and a code lookup', async () => {
+    const kase = {
+      id: '9001-C01',
+      steps: [{ do: 'open' }, { do: 'select', label: '부서', value: '영업1팀' }, { do: 'fill', label: '부서', value: '' }, { do: 'fill', label: '담당', value: '' }, { do: 'click', label: '조회' }],
+      expect: [{ type: 'noError' }],
+    };
+    const r = await runner.runCase(tc('9001', [kase]), kase);
+    assert.equal(r.verdict, 'pass', JSON.stringify(r));
+    assert.equal(r.observed.request.body.dept, '');
+    const frame = runner.page.frames().find((f) => f.url().includes('/menu/9001'));
+    assert.deepEqual(await frame.evaluate(() => [form.repCode.value, document.getElementById('f-rep').value]), ['', '']);
+  });
+
+  test('a fill the page does not keep fails the step', async () => {
+    const kase = { id: '9001-F01', steps: [{ do: 'open' }, { do: 'fill', label: '관리번호', value: '17095009' }], expect: [{ type: 'noError' }] };
+    const r = await runner.runCase(tc('9001', [kase]), kase);
+    assert.equal(r.verdict, 'fail');
+    assert.match(r.reason, /fill not applied: 관리번호/);
+  });
+
+  test('member lookup: select the exact member (directly or via the dialog), else fail', async () => {
+    for (const id of ['m-one', 'm-two']) {
+      const kase = { id: `9001-L-${id}`, steps: [{ do: 'open' }, { do: 'fill', label: '회원ID', value: id }, { do: 'click', label: '회원조회' }], expect: [{ type: 'visible', text: `회원:${id}` }] };
+      const r = await runner.runCase(tc('9001', [kase]), kase);
+      assert.equal(r.verdict, 'pass', JSON.stringify(r));
+      assert.deepEqual(r.observed.request, { method: 'POST', path: '/api/9001/search', query: {}, body: { memberId: id } });
+    }
+    const kase = { id: '9001-L-none', steps: [{ do: 'open' }, { do: 'fill', label: '회원ID', value: 'nobody' }], expect: [] };
+    const r = await runner.runCase(tc('9001', [kase]), kase);
+    assert.equal(r.verdict, 'fail');
+    assert.match(r.reason, /lookup not selected: 회원ID nobody/);
+  });
+
   test('non-portal case is skipped', async () => {
     const kase = { id: '9001-M01', targets: ['magma'], steps: [], expect: [] };
     assert.equal((await runner.runCase(tc('9001', [kase]), kase)).verdict, 'skipped');
@@ -383,5 +497,8 @@ describe('helpers', () => {
     assert.match(normalizeDateValue('오늘'), /^\d{4}-\d{2}-\d{2}$/);
     assert.equal(normalizeLabel(' 부 서: '), '부서');
     assert.equal(exactLabel('날짜 *'), '날짜');
+    assert.equal(looksLikeDate('17095009'), false); // a sales number
+    assert.equal(looksLikeDate('20260710'), true);
+    assert.equal(looksLikeDate('2026-07-10 ~ 2026-07-11'), true);
   });
 });

@@ -190,6 +190,8 @@ export function classifyButton(label, note = '') {
   const t = plain(label);
   const bare = t.replace(/\s*(버튼|\([^)]*\))$/g, '').trim();
   if (/^(조회|검색|재조회)(\s*\/\s*(조회|검색))?$/.test(bare)) return { kind: 'search' };
+  // A one-character typo of the search caption, when the description says it searches.
+  if (bare.length === 2 && ['조회', '검색'].some((w) => [...w].filter((ch, i) => ch !== bare[i]).length === 1) && /조회|검색/.test(plain(note))) return { kind: 'search' };
   if (/엑셀|excel|다운로드|download|출력|인쇄|프린트/i.test(t) && !/업로드|upload|이동|등록|추가|삭제|저장$/i.test(t)) {
     return { kind: 'download' };
   }

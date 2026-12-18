@@ -155,6 +155,7 @@ function readPageState({ errorText, menu }) {
   let totals = [];
   let gridState = '';
   let domRows = 0;
+  let ariaRows = null;
   let headRows = [];
   if (grid) {
     const head = grid.tHead?.rows.length ? grid.tHead.rows[grid.tHead.rows.length - 1] : grid.querySelector('tr');
@@ -183,8 +184,10 @@ function readPageState({ errorText, menu }) {
     totals = [...foot, ...dataRows.filter(isTotal)].map((r) => [...r.cells].map((c) => collapse(c.innerText || c.textContent)));
     const ar = Number(grid.getAttribute('aria-rowcount'));
     if (Number.isFinite(ar) && ar > 0) {
-      const logical = ar - (grid.tHead?.rows.length || 1) - foot.length;
-      rows = Math.max(logical, domRows);
+      // aria-rowcount = data rows + header + footer *as it was when the rows were set*; a footer
+      // toggled later (totals arriving after the rows) makes this off by one.
+      ariaRows = Math.max(0, ar - (grid.tHead?.rows.length || 1) - foot.length);
+      rows = Math.max(ariaRows, domRows);
     } else {
       rows = domRows;
     }
@@ -192,22 +195,48 @@ function readPageState({ errorText, menu }) {
     gridState = vp?.getAttribute('data-ui-state') || '';
   }
   // Result count text such as "총 12건".
+  // Result count text ("조회 결과 23건", "총 3건", "1건 조회했습니다"); a labelled total wins over
+  // other "N건" texts such as a render counter.
   let countText = '';
+  const countTexts = [];
   for (const el of document.querySelectorAll('span,strong,em,b,p,div,output,[role=status]')) {
     if (el.children.length > 3) continue;
     const t = collapse(el.textContent);
-    if (t.length <= 40 && /[\d,]+\s*건/.test(t) && !el.closest('table') && visible(el)) { countText = t; break; }
+    if (t.length <= 40 && /[\d,]+\s*건/.test(t) && !el.closest('table') && visible(el) && !countTexts.includes(t)) countTexts.push(t);
   }
+  countText = countTexts.find((t) => /(조회\s*결과|총|전체|검색\s*결과)\s*:?\s*[\d,]+\s*건/.test(t))
+    || countTexts.find((t) => /[\d,]+\s*건\s*(조회|검색)/.test(t))
+    || countTexts.find((t) => !/렌더|선택/.test(t)) || '';
+  const textRows = countText ? Number((/([\d,]+)\s*건/.exec(countText) || [])[1]?.replace(/,/g, '')) : null;
   if (countText) push(texts, countText);
+  // Empty result: no data rows and an empty marker (or "0건") wins over aria-rowcount, which can
+  // be stale while the footer/totals row toggles after the rows were set.
+  if (grid && domRows === 0) {
+    const scope = grid.closest('[data-ui-state]') || grid.parentElement || grid;
+    const emptyShown = [...scope.querySelectorAll('[data-empty-row],.xpf-empty')].some(visible)
+      || ['empty'].includes(gridState);
+    const zeroCount = /(^|[^\d,])0\s*건/.test(countText);
+    if (emptyShown || zeroCount) { rows = 0; ariaRows = 0; }
+  }
   const busy = !!document.querySelector('[data-ui-state=loading],[aria-busy=true]');
-  return { errors, texts: texts.slice(0, 40), columns, rows, domRows, head: headRows, totals, gridState, countText, busy, hasGrid: !!grid };
+  const rowCounts = { aria: ariaRows, dom: grid ? domRows : null, text: Number.isFinite(textRows) ? textRows : null };
+  return { errors, texts: texts.slice(0, 40), columns, rows, domRows, rowCounts, head: headRows, totals, gridState, countText, busy, hasGrid: !!grid };
 }
 
 // Reads and dismisses an open alert modal / dialog that carries a message.
 const DATE_WORD = /^(오늘|금일|어제|전일|내일|이번\s*달|당월)$/;
-function looksLikeDate(value) {
+export function looksLikeDate(value) {
+  // Only real calendar dates (19xx/20xx, month 1-12, day 1-31): "17095009" is a sales number, not a date.
+  const isDate = (v) => {
+    const m = /^(\d{4})[.\-/]?(\d{1,2})(?:[.\-/]?(\d{1,2}))?\.?$/.exec(v);
+    if (!m) return false;
+    const [y, mo, d] = [Number(m[1]), Number(m[2]), m[3] === undefined ? 1 : Number(m[3])];
+    const compact = !/[.\-/]/.test(v);
+    if (compact && v.length !== 8 && v.length !== 6) return false;
+    return y >= 1900 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31;
+  };
   const parts = String(value ?? '').split(/\s*~\s*/).map((v) => v.trim());
-  return parts.length <= 2 && parts.every((v) => /^\d{4}[.\-/]?\d{1,2}([.\-/]?\d{1,2})?\.?$/.test(v) || DATE_WORD.test(v));
+  return parts.length <= 2 && parts.every((v) => isDate(v) || DATE_WORD.test(v));
 }
 
 // In page: date inputs belonging to the same filter as `sel` (inside its field, or in the
@@ -301,6 +330,7 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     return {
       failed: [], server: [], console: [], blocked: [], dialogs: [], pending: new Set(), seq: 0,
       writeOk: false, waiters: new Set(), idleTimeout: false, idleUnmet: [], notClicked: [], settledSeq: -1,
+      requests: [], step: -1, filled: [], responseReads: [],
     };
   }
 
@@ -366,9 +396,72 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     attachPageListeners();
   }
 
+  // Effective parameters of the menu's own requests, so the data layer can repeat the query.
+  function recordRequest(request) {
+    try {
+      const u = new URL(request.url());
+      const query = Object.fromEntries([...u.searchParams.entries()].filter(([k]) => !/^(_salesPortalAuditMenuId|embedded|v)$/.test(k)));
+      let body;
+      const raw = request.postData();
+      if (raw) {
+        try { body = JSON.parse(raw); } catch { body = Object.fromEntries(new URLSearchParams(raw)); }
+      }
+      const entry = { method: request.method(), path: u.pathname, query, ...(body !== undefined ? { body } : {}), type: request.resourceType(), step: rec.step };
+      rec.requests.push(entry);
+      requestEntries.set(request, entry);
+      if (rec.requests.length > 20) rec.requests.shift();
+    } catch { /* ignore */ }
+  }
+
+  // Total count reported by a JSON response (totalCount / totalElements / total ...).
+  async function recordResponseTotal(response) {
+    const entry = requestEntries.get(response.request());
+    if (!entry || response.status() >= 400) return;
+    if (!/json/i.test(response.headers()['content-type'] || '')) return;
+    try {
+      const data = await response.json();
+      const pick = (o) => {
+        if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
+        for (const k of ['totalCount', 'totalElements', 'totalRows', 'rowCount', 'total']) {
+          const v = o[k];
+          if (typeof v === 'number' && Number.isFinite(v)) return v;
+          if (typeof v === 'string' && /^\d+$/.test(v)) return Number(v);
+        }
+        return null;
+      };
+      const total = pick(data) ?? pick(data?.page) ?? pick(data?.meta) ?? pick(data?.rows) ?? pick(data?.data);
+      if (total !== null) entry.total = total;
+    } catch { /* not JSON */ }
+  }
+
+  function searchRequest() {
+    const hasParams = (r) => Object.keys(r.query).length || (r.body && typeof r.body === 'object' && Object.keys(r.body).length);
+    const candidates = rec.requests.filter((r) => !/\/(totals|summary)$/.test(r.path) && hasParams(r));
+    const pick = candidates[candidates.length - 1] || rec.requests[rec.requests.length - 1];
+    if (!pick) return undefined;
+    const out = { method: pick.method, path: pick.path, query: pick.query, ...(pick.body !== undefined ? { body: pick.body } : {}) };
+    // Total of the latest response on the same endpoint that reported one (later pages may not).
+    const withTotal = rec.requests.filter((r) => r.path === pick.path && typeof r.total === 'number');
+    if (withTotal.length) out.total = withTotal[withTotal.length - 1].total;
+    let json = JSON.stringify(out);
+    if (json.length > 2048) {
+      // Keep it under 2 KB: drop empty parameters first, then cut long values.
+      const trim = (o) => Object.fromEntries(Object.entries(o || {}).filter(([, v]) => v !== '' && v !== null)
+        .map(([k, v]) => [k, typeof v === 'string' ? v.slice(0, 120) : v]));
+      out.query = trim(out.query);
+      if (out.body && typeof out.body === 'object') out.body = trim(out.body);
+      json = JSON.stringify(out);
+      if (json.length > 2048) return { method: out.method, path: out.path, truncated: json.slice(0, 1900) };
+    }
+    return out;
+  }
+
+  const requestEntries = new WeakMap();
+
   function attachPageListeners() {
     page.on('request', (request) => {
       if (!isMenuRequest(request)) return;
+      recordRequest(request);
       rec.pending.add(request);
       rec.seq += 1;
       rec.waiters.forEach((w) => w());
@@ -378,6 +471,7 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     page.on('requestfailed', finish);
     page.on('response', (response) => {
       const request = response.request();
+      if (requestEntries.has(request)) rec.responseReads.push(recordResponseTotal(response));
       const type = request.resourceType();
       if (response.status() >= 400 && sameOrigin(response.url()) && ['xhr', 'fetch', 'document'].includes(type)) {
         const entry = `${response.status()} ${request.method()} ${pathOf(response.url())}`;
@@ -646,8 +740,8 @@ export async function createPortalRunner(config, runDir, opts = {}) {
         if (step.option !== undefined && hit.tag === 'select') await selectNative(locator, hit, String(step.option));
         const [from, to] = String(value).split(/\s*~\s*/);
         const type = ends[0].type;
-        await fillValue(hit.frame.locator(ends[0].selector).first(), type, from);
-        if (ends.length > 1) await fillValue(hit.frame.locator(ends[ends.length - 1].selector).first(), type, to ?? from);
+        await fillValue(hit.frame.locator(ends[0].selector).first(), type, from, `${step.label} (from)`);
+        if (ends.length > 1) await fillValue(hit.frame.locator(ends[ends.length - 1].selector).first(), type, to ?? from, `${step.label} (to)`);
         return;
       }
     }
@@ -664,15 +758,70 @@ export async function createPortalRunner(config, runDir, opts = {}) {
         const last = ends[ends.length - 1];
         return last.id ? `#${CSS.escape(last.id)}` : last.name ? `input[name="${CSS.escape(last.name)}"]` : null;
       }, hit.selector);
-      await fillValue(locator, hit.type, range[0]);
-      if (to) await fillValue(hit.frame.locator(to).first(), hit.type, range[1]);
+      await fillValue(locator, hit.type, range[0], `${step.label} (from)`);
+      if (to) await fillValue(hit.frame.locator(to).first(), hit.type, range[1], `${step.label} (to)`);
       return;
     }
     if (['date', 'month', 'datetime-local'].includes(hit.type)) value = normalizeDateValue(value, hit.type);
-    await fillValue(locator, hit.type, value);
+    if (await isMemberLookup(locator)) {
+      await selectMember(locator, step.label, String(value));
+      return;
+    }
+    await fillValue(locator, hit.type, value, step.label);
   }
 
-  async function fillValue(locator, type, value) {
+  // --- member lookup (member-id-search component) -----------------------------
+  // The server ignores a typed member ID unless it was chosen: the component keeps a hidden
+  // `<idName>Selection` input equal to the ID only after a selection (Enter on an exact match,
+  // or a row picked in the member dialog); otherwise the form submits an empty memberId.
+
+  const isMemberLookup = (locator) => locator.evaluate((e) => e.hasAttribute('data-member-id-search-id')
+    && !!e.closest('[data-member-id-search-component]')
+    && e.closest('[data-member-id-search-component]').getAttribute('data-member-id-search-mode') !== 'like').catch(() => false);
+
+  const memberSelected = (locator, value) => locator.evaluate((e, v) => {
+    const form = e.form || e.closest('form') || document;
+    const name = e.name || 'memberId';
+    const sel = form.querySelector(`input[name="${CSS.escape(name)}Selection"]`) || form.querySelector('[data-member-selection]');
+    const root = e.closest('[data-member-id-search-component]');
+    const nameField = root?.querySelector('[data-member-id-search-name]');
+    return {
+      selected: String(sel?.value ?? '').trim().toLowerCase() === String(v).trim().toLowerCase()
+        && String(e.value).trim().toLowerCase() === String(v).trim().toLowerCase(),
+      id: e.value,
+      name: nameField?.value ?? '',
+    };
+  }, value).catch(() => ({ selected: false }));
+
+  async function selectMember(locator, label, value) {
+    await locator.fill(value);
+    await act(() => locator.press('Enter'));
+    let state = await memberSelected(locator, value);
+    if (!state.selected) {
+      // Several candidates: the member dialog is open (possibly moved to the shell); pick the exact ID.
+      for (const f of frames()) {
+        const rows = f.locator('[data-member-dialog] [data-member-result-body] tr[data-member-index]:visible');
+        const n = await rows.count().catch(() => 0);
+        if (!n) continue;
+        const cells = await rows.evaluateAll((trs) => trs.map((tr) => [...tr.cells].map((c) => c.textContent.trim().toLowerCase())));
+        const index = cells.findIndex((cs) => cs.includes(value.trim().toLowerCase()));
+        if (index >= 0) await act(() => rows.nth(index).dblclick());
+        break;
+      }
+      state = await memberSelected(locator, value);
+    }
+    if (!state.selected) {
+      // Leave no dialog open for the following steps.
+      for (const f of frames()) {
+        const close = f.locator('[data-member-dialog] [data-member-dialog-close]:visible').first();
+        if (await close.count()) await close.click().catch(() => {});
+      }
+      throw new Error(`lookup not selected: ${label} ${value}`);
+    }
+    rec.filled.push({ label, locator, value, member: true });
+  }
+
+  async function fillValue(locator, type, value, label = '') {
     if (['date', 'month'].includes(type)) value = normalizeDateValue(value, type);
     const state = await locator.evaluate((e) => ({ locked: Boolean(e.readOnly || e.disabled), value: e.value ?? '' })).catch(() => null);
     if (state?.locked) {
@@ -681,9 +830,57 @@ export async function createPortalRunner(config, runDir, opts = {}) {
       if (n(state.value) === n(value) || (n(value) && n(state.value).includes(n(value)))) return;
       throw new Error(`read-only field shows "${state.value}", wanted "${value}"`);
     }
+    if (String(value).trim() === '' && await clearLookup(locator)) {
+      rec.filled.push({ label: label || '(clear)', locator, value: '', picked: false });
+      return;
+    }
     await locator.fill(String(value));
-    if (await pickLookupOption(locator, String(value))) return;
-    await locator.dispatchEvent('change').catch(() => {});
+    const picked = await pickLookupOption(locator, String(value));
+    if (!picked) await locator.dispatchEvent('change').catch(() => {});
+    // Read back: the page may reformat (commas, dashes) but must keep the value.
+    const actual = await locator.inputValue().catch(() => null);
+    if (actual !== null && !sameValue(actual, value, picked)) {
+      throw new Error(`fill not applied: ${label || value} (shows "${actual}")`);
+    }
+    rec.filled.push({ label: label || String(value), locator, value: String(value), picked });
+  }
+
+  function sameValue(actual, wanted, loose) {
+    const n = (t) => String(t ?? '').normalize('NFKC').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+    return n(actual) === n(wanted) || (loose && n(wanted) && n(actual).includes(n(wanted)));
+  }
+
+  // Before a click: every value filled in this case must still be on screen.
+  async function verifyFilled() {
+    for (const f of rec.filled) {
+      if (f.member) {
+        const state = await memberSelected(f.locator, f.value);
+        if (!state.selected) throw new Error(`lookup not selected: ${f.label} ${f.value} (cleared before click)`);
+        continue;
+      }
+      const actual = await f.locator.inputValue().catch(() => null);
+      if (actual !== null && !sameValue(actual, f.value, f.picked)) {
+        throw new Error(`fill not applied: ${f.label} (now "${actual}")`);
+      }
+    }
+  }
+
+  // Empty value on a code lookup (a preset such as Rep): use its clear button, then check that
+  // both the display and the hidden code are empty.
+  async function clearLookup(locator) {
+    const inLookup = await locator.evaluate((e) => !!e.closest('[data-code-lookup]')).catch(() => false);
+    if (!inLookup) return false;
+    const root = locator.locator('xpath=ancestor::*[@data-code-lookup][1]');
+    const clear = root.locator('[data-code-lookup-clear]').first();
+    if (await clear.isVisible().catch(() => false)) await clear.click();
+    else { await locator.fill(''); await locator.dispatchEvent('change').catch(() => {}); }
+    const state = await root.evaluate((r) => ({
+      display: r.querySelector('[data-code-lookup-display]')?.value ?? '',
+      code: r.querySelector('[data-code-lookup-code]')?.value ?? '',
+    })).catch(() => ({ display: '?', code: '?' }));
+    if (state.display.trim() || state.code.trim()) throw new Error(`fill not applied: lookup still shows "${state.display || state.code}"`);
+    await locator.press('Escape').catch(() => {});
+    return true;
   }
 
   // Code lookups (span[data-code-lookup] > input[data-code-lookup-display]) only take a value when
@@ -734,7 +931,7 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     }
     if (hit.tag !== 'select') {
       // Lookup / combobox input: type the text and pick the matching option.
-      await fillValue(locator, hit.type, value);
+      await fillValue(locator, hit.type, value, step.label);
       return;
     }
     await selectNative(locator, hit, value);
@@ -753,7 +950,11 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     // Read the options once and pick: exact label, exact value, normalised label, containment.
     const options = await locator.evaluate((el) => [...el.options].map((o) => ({ v: o.value, t: o.textContent.trim() })));
     const n = (s) => String(s).normalize('NFKC').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
-    const match = options.find((o) => o.t === value) || options.find((o) => o.v === value)
+    const blank = String(value).trim() === '';
+    const match = blank
+      // Clearing a preset: the empty-value option, else the "전체"/"선택" placeholder.
+      ? options.find((o) => o.v === '') || options.find((o) => /^[-\s]*(전체|선택)/.test(o.t))
+      : options.find((o) => o.t === value) || options.find((o) => o.v === value)
       || options.find((o) => n(o.t) === n(value)) || options.find((o) => n(value) && n(o.t).includes(n(value)));
     if (!match) throw new Error(`option not found: ${value} (have: ${options.map((o) => o.t.trim()).slice(0, 12).join(', ')})`);
     await locator.selectOption(match.v, { force, timeout: Math.min(actionTimeout, 5000) });
@@ -810,6 +1011,7 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     const why = verifyOnlyReason(hit, step.label);
     if (why) return verifyOnly(locator, step.label, why);
     if (await locator.isDisabled().catch(() => false)) throw new Error(`disabled: ${step.label}`);
+    await verifyFilled();
     await act(() => (dbl ? locator.dblclick() : locator.click()));
   }
 
@@ -891,6 +1093,14 @@ export async function createPortalRunner(config, runDir, opts = {}) {
 
   async function observe() {
     const out = { rows: null, columns: [], texts: [], errors: [], totals: [] };
+    // Read the grid only once it has left its loading state (bounded by the idle cap).
+    const menuFrame = frames()[0];
+    if (menuFrame) {
+      await menuFrame.waitForFunction(() => {
+        const vis = (el) => (typeof el.checkVisibility === 'function' ? el.checkVisibility({ checkVisibilityCSS: true }) : el.getClientRects().length > 0);
+        return ![...document.querySelectorAll('[data-ui-state=loading],[aria-busy=true]')].some(vis);
+      }, null, { timeout: idleCap, polling: 50 }).catch(() => { rec.idleTimeout = true; });
+    }
     const states = [];
     for (const [i, f] of frames().entries()) {
       const s = await f.evaluate(readPageState, { errorText: ERROR_TEXT.source, menu: i === 0 }).catch(() => null);
@@ -899,6 +1109,7 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     const menu = states[0];
     if (menu) {
       out.rows = menu.hasGrid ? menu.rows : null;
+      out.rowCounts = { ...menu.rowCounts, response: null };
       out.columns = menu.columns;
       out.totals = menu.totals;
       if (menu.head?.length) out.head = menu.head;
@@ -1061,6 +1272,7 @@ export async function createPortalRunner(config, runDir, opts = {}) {
       for (const [i, step] of steps.entries()) {
         try {
           const ts = Date.now();
+          rec.step = i;
           await runStepWithRetry(tc, kase, step);
           trace(`${kase.id} step ${step.do} ${step.label ?? ''} ${Date.now() - ts}ms`);
         } catch (error) {
@@ -1108,6 +1320,19 @@ export async function createPortalRunner(config, runDir, opts = {}) {
     if (alerts.length) observed.alerts = alerts;
     if (rec.idleTimeout) observed.idleTimeout = true;
     if (rec.notClicked.length) observed.notClicked = rec.notClicked;
+    await Promise.allSettled(rec.responseReads);
+    const request = searchRequest();
+    if (request) observed.request = request;
+    if (observed.rowCounts) {
+      // rows by priority: server total > count text > aria-rowcount > DOM rows. Disagreement is
+      // recorded, not failed (paged/virtual grids legitimately show fewer DOM rows).
+      const counts = { ...observed.rowCounts, response: typeof request?.total === 'number' ? request.total : null };
+      observed.rowCounts = counts;
+      const chosen = [counts.response, counts.text, counts.aria, counts.dom].find((v) => typeof v === 'number');
+      if (chosen !== undefined) observed.rows = chosen;
+      const distinct = new Set([counts.response, counts.text, counts.aria, counts.dom].filter((v) => typeof v === 'number'));
+      if (distinct.size > 1) observed.rowCountConflict = true;
+    }
 
     const checks = [];
     if (!blockedReason && !skippedReason) {
