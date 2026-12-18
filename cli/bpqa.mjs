@@ -12,6 +12,8 @@ bpqa report [runId]                 build report.html
 bpqa review [runId] [--fails]       list results that need a model or a person
 bpqa verdict <caseId> <target> <pass|fail|blocked> [--reason text] [--run runId]
 bpqa menus [--grep text]            list menus with TC counts
+bpqa data plan [runId]              data-layer checks (SQL) still to run for a run
+bpqa data record <caseId> --file f  record a query result and judge screen vs data
 
 Options: --home <dir> (workspace; BPQA_HOME wins)`;
 
@@ -52,6 +54,8 @@ export function applyOverride(tc, file) {
   const byId = new Map(tc.cases.map((k) => [k.id, k]));
   for (const id of over.remove ?? []) byId.delete(id);
   for (const k of over.cases ?? []) byId.set(k.id, { tier: 'deep', write: false, targets: ['portal'], ...k, reviewed: true });
+  // `data` attaches a data-layer check to an existing case without replacing its steps.
+  for (const [id, data] of Object.entries(over.data ?? {})) if (byId.has(id)) byId.get(id).data = data;
   tc.cases = [...byId.values()];
   if (over.portal) tc.portal = { ...tc.portal, ...over.portal };
   if (over.magma) tc.magma = { ...tc.magma, ...over.magma };
@@ -153,6 +157,7 @@ const EXTERNAL = {
   review: ['run', 'reviewCommand'],
   verdict: ['run', 'verdictCommand'],
   doctor: ['doctor', 'doctorCommand'],
+  data: ['data', 'dataCommand'],
 };
 
 async function external(command, context) {

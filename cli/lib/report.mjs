@@ -31,11 +31,11 @@ td.v{white-space:nowrap;font-weight:600}td.ms{text-align:right;color:var(--mut);
 .chk{font-size:12px;color:var(--mut);margin-top:2px;word-break:break-all}#zoom{position:fixed;inset:0;background:#000c;display:none;align-items:center;justify-content:center;z-index:9}#zoom img{max-width:96vw;max-height:96vh}
 </style></head><body>
 <header><h1>통합 QA 리포트</h1><div class="mut" id="meta"></div><div class="tiles" id="tiles"></div></header>
-<main><div class="bar"><input id="q" placeholder="메뉴 번호·이름·사유 검색" size="28"><select id="tg"><option value="">대상 전체</option><option value="portal">세일즈포털</option><option value="magma">마그마</option><option value="parity">포털↔마그마 비교</option></select><label><input type="checkbox" id="open"> 모두 펼치기</label></div><div id="list"></div></main>
+<main><div class="bar"><input id="q" placeholder="메뉴 번호·이름·사유 검색" size="28"><select id="tg"><option value="">대상 전체</option><option value="portal">세일즈포털</option><option value="magma">마그마</option><option value="data">화면↔데이터</option><option value="parity">포털↔마그마 비교</option></select><label><input type="checkbox" id="open"> 모두 펼치기</label></div><div id="list"></div></main>
 <div id="zoom"><img alt=""></div>
 <script id="data" type="application/json">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>
 <script>
-const D=JSON.parse(document.getElementById('data').textContent),S=D.summary,L={pass:'통과',fail:'실패',unsure:'확인 필요',blocked:'실행 불가',skipped:'건너뜀'},T={portal:'세일즈포털',magma:'마그마',parity:'비교'};
+const D=JSON.parse(document.getElementById('data').textContent),S=D.summary,L={pass:'통과',fail:'실패',unsure:'확인 필요',blocked:'실행 불가',skipped:'건너뜀'},T={portal:'세일즈포털',magma:'마그마',parity:'비교',data:'화면↔데이터'};
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]);let vf='';
 document.getElementById('meta').textContent='실행 '+S.runId+' · 메뉴 '+S.menus+'개 · 결과 '+S.count+'건 · '+S.seconds+'초 · 범위 '+S.tier+' · 대상 '+S.target+(S.infra&&S.infra.length?' · 환경 문제: '+S.infra.join(' | '):'');
 function tiles(){const el=document.getElementById('tiles');el.innerHTML=Object.keys(L).map(k=>'<div class="tile '+k+(vf===k?' on':'')+'" data-v="'+k+'"><b>'+(S.total[k]||0)+'</b>'+L[k]+'</div>').join('');el.querySelectorAll('.tile').forEach(t=>t.onclick=()=>{vf=vf===t.dataset.v?'':t.dataset.v;tiles();draw()})}

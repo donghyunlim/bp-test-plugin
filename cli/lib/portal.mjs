@@ -155,6 +155,7 @@ function readPageState({ errorText, menu }) {
   let totals = [];
   let gridState = '';
   let domRows = 0;
+  let headRows = [];
   if (grid) {
     const head = grid.tHead?.rows.length ? grid.tHead.rows[grid.tHead.rows.length - 1] : grid.querySelector('tr');
     columns = [...(head?.cells || [])].filter((c) => visible(c) || c.offsetWidth > 0 || c.getClientRects().length)
@@ -164,6 +165,20 @@ function readPageState({ errorText, menu }) {
     const dataRows = body.filter((r) => !r.hasAttribute('data-empty-row') && !r.dataset.xpfGridVirtualSpacer
       && !r.hidden && !(r.cells.length === 1 && (r.cells[0].classList.contains('xpf-empty') || r.cells[0].colSpan > 1)));
     domRows = dataRows.filter((r) => !isTotal(r)).length;
+    // First rows as shown, aligned with the header cells, for comparison with the data layer.
+    const shown = [...(grid.tHead?.rows.length ? grid.tHead.rows[grid.tHead.rows.length - 1] : grid.querySelector('tr'))?.cells || []].map((c) => visible(c) || c.offsetWidth > 0 || c.getClientRects().length > 0);
+    // An editable grid keeps its values in controls, not in text.
+    const cellValue = (c) => {
+      const ctl = c.querySelector('input:not([type=hidden]),select,textarea');
+      if (!ctl) return collapse(c.innerText || c.textContent);
+      if (ctl.tagName === 'SELECT') return collapse(ctl.selectedOptions[0]?.textContent || '');
+      if (ctl.type === 'checkbox' || ctl.type === 'radio') {
+        const on = c.querySelector('input:checked');
+        return on ? collapse(on.closest('label')?.textContent || on.value) : '';
+      }
+      return collapse(ctl.value);
+    };
+    headRows = dataRows.filter((r) => !isTotal(r)).slice(0, 5).map((r) => [...r.cells].filter((_, i) => shown[i] !== false).map(cellValue));
     const foot = grid.tFoot && !grid.tFoot.hidden ? [...grid.tFoot.rows] : [];
     totals = [...foot, ...dataRows.filter(isTotal)].map((r) => [...r.cells].map((c) => collapse(c.innerText || c.textContent)));
     const ar = Number(grid.getAttribute('aria-rowcount'));
@@ -185,7 +200,7 @@ function readPageState({ errorText, menu }) {
   }
   if (countText) push(texts, countText);
   const busy = !!document.querySelector('[data-ui-state=loading],[aria-busy=true]');
-  return { errors, texts: texts.slice(0, 40), columns, rows, domRows, totals, gridState, countText, busy, hasGrid: !!grid };
+  return { errors, texts: texts.slice(0, 40), columns, rows, domRows, head: headRows, totals, gridState, countText, busy, hasGrid: !!grid };
 }
 
 // Reads and dismisses an open alert modal / dialog that carries a message.
@@ -886,6 +901,7 @@ export async function createPortalRunner(config, runDir, opts = {}) {
       out.rows = menu.hasGrid ? menu.rows : null;
       out.columns = menu.columns;
       out.totals = menu.totals;
+      if (menu.head?.length) out.head = menu.head;
     }
     for (const s of states) {
       s.texts.forEach((t) => !out.texts.includes(t) && out.texts.push(t));

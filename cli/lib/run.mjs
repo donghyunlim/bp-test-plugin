@@ -1,5 +1,5 @@
 // bpqa run: select menus, run both lanes concurrently, judge, write results and the report.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { judgeCase, judgeParity, summarise } from './judge.mjs';
 import { buildReport } from './report.mjs';
@@ -190,7 +190,7 @@ export function reportCommand({ positional = [], workspace }) {
 }
 
 export function resolveRun(runsDir, runId) {
-  const id = runId && runId !== true ? runId : readdirSync(runsDir).filter((d) => existsSync(join(runsDir, d, 'results.jsonl'))).sort().pop();
+  const id = runId && runId !== true ? runId : readdirSync(runsDir).filter((d) => existsSync(join(runsDir, d, 'results.jsonl'))).sort((x, y) => statSync(join(runsDir, x, 'results.jsonl')).mtimeMs - statSync(join(runsDir, y, 'results.jsonl')).mtimeMs).pop();
   if (!id) throw new Error(`no runs in ${runsDir}`);
   return join(runsDir, id);
 }

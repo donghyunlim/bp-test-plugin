@@ -133,3 +133,13 @@ bpqa verdict <caseId> <target> <pass|fail|blocked> --reason "…"   record a rev
 
 ```
 Exit code of `run`: 0 all pass, 1 any fail, 2 infrastructure blocked.
+
+## Data layer
+
+A case may carry `data` (see `cli/lib/data.mjs`). The database is the oracle for what the screen must show; the legacy
+and the new system read the same database, so comparing the new screen with the query result also covers their parity
+for read flows. The legacy screen lane is then needed only for cases that must prove the legacy screen itself.
+
+`bpqa data plan` lists pending SQL; `bpqa data record <caseId> --file result.json` judges and adds a result line with
+`"target": "data"` (`data.rows`: screen row count equals the database count; `data.values`: first rows equal cell by cell
+through `map`). The CLI never connects to a database.

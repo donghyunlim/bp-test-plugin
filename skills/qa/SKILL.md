@@ -23,7 +23,8 @@ Write to the user in the language they use. Report only what the commands printe
    `bpqa verdict <caseId> <portal|magma|parity> <pass|fail|blocked> --reason "<one sentence with what the screenshot shows>"`.
    Decide from the screenshot only. If the screenshot does not show enough, leave the row `unsure` and say so. With more than 30 unclear rows, hand batches of 15 to subagents (give them this step and the row list) and keep at most 4 running.
    Add `--fails` to also re-check machine failures when the user asks for a double check.
-5. **Report.** The report is `runs/<runId>/report.html` (rebuilt by every `verdict`). Tell the user:
+5. **Data layer (screen vs real data).** `bpqa data plan` prints, for cases that carry a `data` spec, the SQL that gives the correct answer for the same conditions. Run each with the database tool available in this session: `count` with a read-only query; `rows` with a read-only query, or, when `rowsIsExec` is true, as a procedure call in dry-run/rollback mode only. Save `{"count": n, "columns": [...], "rows": [first 5 rows]}` to a temp file and run `bpqa data record <caseId> --file <file>`; the CLI compares the row count and the first rows cell by cell with what the screen showed and adds a 화면↔데이터 line to the report. Never commit anything to the database in this step, never run a statement that is not in the plan, keep masked values masked, and skip the step (say so in the report) when no database tool is available. With many checks, hand them to subagents in batches of 10.
+6. **Report.** The report is `runs/<runId>/report.html` (rebuilt by every `verdict`). Tell the user:
    - scope, duration, counts per verdict and per target;
    - each failure as one line: menu, case, what was expected, what was seen;
    - rows still unclear or blocked, grouped by cause, and what the user can do to unblock them (login, write scope, missing sample data);
